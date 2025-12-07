@@ -5,6 +5,7 @@ import datetime
 import logging
 import os
 import pprint
+import re
 import sys
 import time
 from collections import defaultdict
@@ -85,6 +86,7 @@ class GithubIssue:
     label_names: List[str]
     title: str
     created_at: datetime.datetime
+    updated_at: datetime.datetime
     url: str
 
 
@@ -168,9 +170,66 @@ def parse_args(args):
         dest="file_extension",
     )
     parser.add_argument(
+        "--since",
+        help="Only fetch issues/PRs updated since this date. Accepts ISO 8601 (2024-01-15) or relative (7d, 2w, 1m). Requires --multiple-files.",
+        type=str,
+        action="store",
+        dest="since",
+        default=None,
+    )
+    parser.add_argument(
         "--version", action="version", version="gh2md {}".format(__version__)
     )
     return parser.parse_args()
+
+
+def parse_since_argument(since_str: str) -> datetime.datetime:
+    """
+    Parse a since argument string into a datetime.
+
+    Supports:
+    - ISO 8601: "2024-01-15", "2024-01-15T10:30:00Z"
+    - Relative: "7d" (days), "2w" (weeks), "1m" (months), "1y" (years)
+
+    Returns a timezone-aware datetime in UTC.
+    """
+    # Check if it's a relative format (e.g., "7d", "2w", "1m", "1y")
+    relative_pattern = r"^(\d+)([dwmyDWMY])$"
+    match = re.match(relative_pattern, since_str)
+
+    if match:
+        amount = int(match.group(1))
+        unit = match.group(2).lower()
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+
+        if unit == "d":
+            delta = datetime.timedelta(days=amount)
+        elif unit == "w":
+            delta = datetime.timedelta(weeks=amount)
+        elif unit == "m":
+            # Approximate months as 30 days
+            delta = datetime.timedelta(days=amount * 30)
+        elif unit == "y":
+            # Approximate years as 365 days
+            delta = datetime.timedelta(days=amount * 365)
+        else:
+            raise ValueError(f"Unsupported time unit: {unit}")
+
+        return now - delta
+    else:
+        # Try to parse as ISO 8601 date
+        try:
+            parsed = dateutil_parse(since_str)
+            # Ensure timezone-aware (convert to UTC if naive)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+            return parsed
+        except Exception as e:
+            raise ValueError(
+                f"Invalid date format: {since_str}. "
+                f"Expected ISO 8601 (2024-01-15) or relative (7d, 2w, 1m, 1y). Error: {e}"
+            )
 
 
 @dataclass
@@ -221,6 +280,7 @@ class GithubAPI:
                 body
                 state
                 createdAt
+                updatedAt
                 author {
                   login
                   url
@@ -270,6 +330,7 @@ class GithubAPI:
                 body
                 state
                 createdAt
+                updatedAt
                 author {
                   login
                   url
@@ -427,6 +488,7 @@ class GithubAPI:
         include_closed_issues: bool,
         include_prs: bool,
         include_closed_prs: bool,
+        since: Optional[datetime.datetime] = None,
     ) -> Dict[str, Any]:
         """
         Makes the appropriate number of requests to retrieve all the requested
@@ -438,19 +500,22 @@ class GithubAPI:
         pagination.
         """
 
+        # Use smaller page size when using --since for more efficient early termination
+        page_size = 10 if since else self.per_page
+
         variables = {
             "owner": owner,
             "repo": repo,
         }
         if include_issues:
-            variables["issuePerPage"] = self.per_page
+            variables["issuePerPage"] = page_size
             if not include_closed_issues:
                 variables["issueStates"] = ["OPEN"]
         else:
             variables["issuePerPage"] = 0
 
         if include_prs:
-            variables["pullRequestPerPage"] = self.per_page
+            variables["pullRequestPerPage"] = page_size
             if not include_closed_prs:
                 variables["pullRequestStates"] = ["OPEN"]
         else:
@@ -488,6 +553,34 @@ class GithubAPI:
                         has_pr_page = prs["pageInfo"]["hasNextPage"]
                     else:
                         pr_cursor, has_pr_page = None, False
+
+                    # Early termination when using --since
+                    # Stop pagination if all items in the current page are older than since
+                    if since:
+                        issues_nodes = issues["nodes"]
+                        prs_nodes = prs["nodes"]
+
+                        if issues_nodes and include_issues:
+                            all_issues_old = all(
+                                dateutil_parse(i["updatedAt"]) < since
+                                for i in issues_nodes
+                            )
+                            if all_issues_old:
+                                has_issue_page = False
+                                logger.info(
+                                    "All issues in current page are older than since date, stopping issue pagination"
+                                )
+
+                        if prs_nodes and include_prs:
+                            all_prs_old = all(
+                                dateutil_parse(p["updatedAt"]) < since
+                                for p in prs_nodes
+                            )
+                            if all_prs_old:
+                                has_pr_page = False
+                                logger.info(
+                                    "All PRs in current page are older than since date, stopping PR pagination"
+                                )
 
                     logger.info(
                         f"Fetched repo page. total_requests_made={self._total_pages_fetched}, repo_issue_count={issues['totalCount']}, repo_pr_count={prs['totalCount']} issue_cursor={issue_cursor or '-'} pr_cursor={pr_cursor or '-'}"
@@ -573,11 +666,14 @@ class GithubAPI:
         include_prs: bool,
         include_closed_issues: bool,
         include_closed_prs: bool,
+        since: Optional[datetime.datetime] = None,
     ) -> GithubRepo:
         """
         Entry point for fetching a repo.
         """
         logger.info(f"Initiating fetch for repo: {repo_name}")
+        if since:
+            logger.info(f"Filtering for items updated since: {since.isoformat()}")
         if repo_name.count("/") != 1:
             raise ValueError(
                 f"Repo name is not of the form owner/repo: {repo_name}"
@@ -590,6 +686,7 @@ class GithubAPI:
             include_prs=include_prs,
             include_closed_issues=include_closed_issues,
             include_closed_prs=include_closed_prs,
+            since=since,
         )
 
         try:
@@ -602,15 +699,19 @@ class GithubAPI:
         prs = []
         for i in repo_data["issues"]["nodes"]:
             try:
-                issues.append(
-                    self._parse_issue_or_pull_request(i, is_pull_request=False)
-                )
+                parsed_issue = self._parse_issue_or_pull_request(i, is_pull_request=False)
+                # Filter by since date if provided
+                if since is None or parsed_issue.updated_at >= since:
+                    issues.append(parsed_issue)
             except Exception:
                 logger.warning(f"Error parsing issue, skipping: {i}", exc_info=True)
 
         for pr in repo_data["pullRequests"]["nodes"]:
             try:
-                prs.append(self._parse_issue_or_pull_request(pr, is_pull_request=True))
+                parsed_pr = self._parse_issue_or_pull_request(pr, is_pull_request=True)
+                # Filter by since date if provided
+                if since is None or parsed_pr.updated_at >= since:
+                    prs.append(parsed_pr)
             except Exception:
                 logger.warning(
                     f"Error parsing pull request, skipping: {pr}", exc_info=True
@@ -659,6 +760,7 @@ class GithubAPI:
             number=i["number"],
             title=i["title"],
             created_at=dateutil_parse(i["createdAt"]),
+            updated_at=dateutil_parse(i["updatedAt"]),
             url=i["url"],
             label_names=[node["name"] for node in i["labels"]["nodes"]],
             comments=comments,
@@ -862,9 +964,25 @@ def main():
     """Entry point"""
     args = parse_args(sys.argv[1:])
 
+    # Validate --since requires --multiple-files
+    if args.since and not args.use_multiple_files:
+        logger.error("Error: --since requires --multiple-files mode")
+        sys.exit(1)
+
+    # Parse the since argument if provided
+    since_dt = None
+    if args.since:
+        try:
+            since_dt = parse_since_argument(args.since)
+            logger.info(f"Filtering for items updated since: {since_dt.isoformat()}")
+        except ValueError as e:
+            logger.error(f"Error parsing --since argument: {e}")
+            sys.exit(1)
+
     if args.use_multiple_files:
         if os.path.exists(args.output_path):
-            if len(os.listdir(args.output_path)):
+            # Allow existing files when using --since (incremental update mode)
+            if len(os.listdir(args.output_path)) and not args.since:
                 raise RuntimeError(
                     f"Output directory already exists and has files in it: {args.output_path}"
                 )
@@ -879,6 +997,7 @@ def main():
         include_closed_issues=args.include_closed_issues,
         include_prs=args.include_prs,
         include_issues=args.include_issues,
+        since=since_dt,
     )
 
     # Log issue counts

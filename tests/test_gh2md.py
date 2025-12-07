@@ -44,9 +44,11 @@ def test_fetch_and_decode_repository(gh):
 
 
 def test_processing_for_single_issue_produces_result():
+    now = datetime.datetime.now(datetime.timezone.utc)
     issue = gh2md.GithubIssue(
         pull_request=False,
-        created_at=datetime.datetime.now(),
+        created_at=now,
+        updated_at=now,
         number=5,
         state="closed",
         user_login="mattduck",
@@ -145,6 +147,192 @@ def test_invalid_repo_produces_error():
             with pytest.raises(Exception) as exc_info:
                 gh2md.main()
             assert exc_info.value.args[0] == f"Repo name is not of the form owner/repo: {repo_name}"
+
+
+class TestParseSinceArgument:
+    """Test suite for parse_since_argument() date parsing"""
+
+    def test_iso_8601_date_only(self):
+        """Should parse ISO 8601 date without time"""
+        result = gh2md.parse_since_argument("2024-06-09")
+        assert result.year == 2024
+        assert result.month == 6
+        assert result.day == 9
+        assert result.tzinfo is not None
+
+    def test_iso_8601_with_time(self):
+        """Should parse ISO 8601 date with time"""
+        result = gh2md.parse_since_argument("2024-06-09T10:30:00Z")
+        assert result.year == 2024
+        assert result.month == 6
+        assert result.day == 9
+        assert result.hour == 10
+        assert result.minute == 30
+        assert result.tzinfo is not None
+
+    def test_relative_days(self):
+        """Should parse relative days format"""
+        result = gh2md.parse_since_argument("7d")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        expected = now - datetime.timedelta(days=7)
+        # Allow 1 second tolerance for test execution time
+        assert abs((result - expected).total_seconds()) < 1
+
+    def test_relative_weeks(self):
+        """Should parse relative weeks format"""
+        result = gh2md.parse_since_argument("2w")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        expected = now - datetime.timedelta(weeks=2)
+        assert abs((result - expected).total_seconds()) < 1
+
+    def test_relative_months(self):
+        """Should parse relative months format"""
+        result = gh2md.parse_since_argument("1m")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        expected = now - datetime.timedelta(days=30)
+        assert abs((result - expected).total_seconds()) < 1
+
+    def test_relative_years(self):
+        """Should parse relative years format"""
+        result = gh2md.parse_since_argument("1y")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        expected = now - datetime.timedelta(days=365)
+        assert abs((result - expected).total_seconds()) < 1
+
+    def test_relative_uppercase(self):
+        """Should handle uppercase relative formats"""
+        result = gh2md.parse_since_argument("7D")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        expected = now - datetime.timedelta(days=7)
+        assert abs((result - expected).total_seconds()) < 1
+
+    def test_invalid_format_raises_error(self):
+        """Should raise ValueError for invalid format"""
+        with pytest.raises(ValueError) as exc_info:
+            gh2md.parse_since_argument("invalid")
+        assert "Invalid date format" in str(exc_info.value)
+
+    def test_empty_string_raises_error(self):
+        """Should raise ValueError for empty string"""
+        with pytest.raises(ValueError):
+            gh2md.parse_since_argument("")
+
+
+class TestSinceParameter:
+    """Test suite for --since parameter functionality"""
+
+    def test_fetch_repository_with_since(self, gh):
+        """Should fetch only issues updated since given date"""
+        since_date = gh2md.parse_since_argument("2024-06-09")
+        repo = gh.fetch_and_decode_repository(
+            "mattduck/gh2md",
+            include_issues=True,
+            include_prs=True,
+            include_closed_issues=True,
+            include_closed_prs=True,
+            since=since_date,
+        )
+
+        assert repo.full_name == "mattduck/gh2md"
+
+        # All returned issues should have updated_at >= since_date
+        for issue in repo.issues:
+            assert issue.updated_at >= since_date, (
+                f"Issue #{issue.number} has updated_at={issue.updated_at} "
+                f"which is before since={since_date}"
+            )
+
+    def test_script_runs_with_since_flag(self):
+        """Should run successfully with --since flag and --multiple-files"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            test_args = [
+                "gh2md",
+                "mattduck/gh2md",
+                "--multiple-files",
+                "--since=2024-06-09",
+                tmpdir,
+            ]
+            with mock.patch.object(sys, "argv", test_args):
+                gh2md.main()
+
+            assert os.path.exists(tmpdir)
+            files = os.listdir(tmpdir)
+            # Should have some files (issues updated since 2024-06-09)
+            assert len(files) > 0, "Expected at least one issue file"
+
+            # Verify file contents
+            for fname in files:
+                with open(os.path.join(tmpdir, fname)) as f:
+                    contents = f.read()
+                    assert "gh2md" in contents
+
+    def test_since_with_relative_date(self):
+        """Should work with relative date formats"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            test_args = [
+                "gh2md",
+                "mattduck/gh2md",
+                "--multiple-files",
+                "--since=30d",
+                tmpdir,
+            ]
+            with mock.patch.object(sys, "argv", test_args):
+                gh2md.main()
+
+            assert os.path.exists(tmpdir)
+            files = os.listdir(tmpdir)
+            assert len(files) >= 0  # May or may not have recent issues
+
+    def test_since_requires_multiple_files(self):
+        """Should error when --since is used without --multiple-files"""
+        fd, path = tempfile.mkstemp()
+        try:
+            test_args = ["gh2md", "mattduck/gh2md", "--since=2024-06-09", path]
+            with mock.patch.object(sys, "argv", test_args):
+                with pytest.raises(SystemExit) as exc_info:
+                    gh2md.main()
+                assert exc_info.value.code == 1
+        finally:
+            os.remove(path)
+
+    def test_since_allows_existing_directory(self):
+        """Should allow existing files in directory when using --since"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Create a dummy file in the directory
+            dummy_file = os.path.join(tmpdir, "existing.md")
+            with open(dummy_file, "w") as f:
+                f.write("existing content")
+
+            # Should not raise error with --since
+            test_args = [
+                "gh2md",
+                "mattduck/gh2md",
+                "--multiple-files",
+                "--since=2024-06-09",
+                tmpdir,
+            ]
+            with mock.patch.object(sys, "argv", test_args):
+                gh2md.main()
+
+            # Should have the existing file plus any fetched issues
+            files = os.listdir(tmpdir)
+            assert "existing.md" in files
+            assert len(files) >= 1
+
+    def test_since_with_invalid_date_exits(self):
+        """Should exit with error when --since has invalid date format"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            test_args = [
+                "gh2md",
+                "mattduck/gh2md",
+                "--multiple-files",
+                "--since=invalid-date",
+                tmpdir,
+            ]
+            with mock.patch.object(sys, "argv", test_args):
+                with pytest.raises(SystemExit) as exc_info:
+                    gh2md.main()
+                assert exc_info.value.code == 1
 
 
 class TestGetEnvironmentEndpoint:
